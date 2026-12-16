@@ -21,14 +21,14 @@ services:
         - -c
         - >-
           import urllib.request;
-          urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=5)
+          urllib.request.urlopen("http://127.0.0.1:8000/health/ready", timeout=5)
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 10s
 
   postgres:
-    image: pgvector/pgvector:pg16
+    image: postgres:16
     environment:
       POSTGRES_DB: oracle_flow
       POSTGRES_USER: oracle_flow

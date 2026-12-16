@@ -89,5 +89,15 @@ def test_graph_contains_required_nodes_and_mermaid():
     graph = build_graph(FakeStructuredModel())
     mermaid = graph.get_graph().draw_mermaid()
 
-    for node in ("guard_input", "researcher", "actor", "judge", "finalize"):
+    for node in (
+        "input_heuristics",
+        "llm_injection_classifier",
+        "ood_check",
+        "researcher",
+        "actor",
+        "judge",
+        "output_validator",
+        "finalize",
+        "refuse",
+    ):
         assert node in mermaid

@@ -1,0 +1,33 @@
+name: Live evaluations
+
+on:
+  workflow_dispatch:
+
+jobs:
+  live-evals:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -e ".[dev]"
+
+      - name: Run live evaluation suite
+        env:
+          PYTHONPATH: backend
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python -m evals.run_evals --live --report live_eval_report.json
+
+      - name: Upload live evaluation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-evaluation-report
+          path: live_eval_report.json

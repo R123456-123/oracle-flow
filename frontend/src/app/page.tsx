@@ -1,289 +1,429 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
+
 import {
-  AlertCircle,
-  AlertTriangle,
-  ArrowRight,
-  CheckCircle2,
-  ChevronDown,
-  Clock3,
-  Layers3,
-  ScanSearch,
-  ShieldCheck,
-  Target,
-  TrendingUp,
-} from "lucide-react";
+  ApiError,
+  api,
+  type AIComparableEstimateResult,
+  type ComparableEstimateResult,
+  type ComparableSaleInput,
+} from "@/lib/api";
+import { parseComparableSalesCsv } from "@/lib/comparable-csv";
 
-interface AuditLog {
-  verified_drivers: string[];
-  flagged_risks: string[];
-  hallucination_check: string;
-  prompt_injection_detected: boolean;
-  bias_or_unsubstantiated_premium_flagged: boolean;
-}
+type ApiStatus = "checking" | "ready" | "offline";
+type EstimateMode = "comparable" | "ai";
+type EstimateResult = ComparableEstimateResult | AIComparableEstimateResult;
 
-interface ValuationResult {
-  is_safe_to_process: boolean;
-  refusal_reason: string | null;
-  market_value_range: number[];
-  distress_value_range: number[];
-  resale_potential_index: number;
-  estimated_time_to_sell_days: number[];
-  agent_confidence_score: number;
-  oversight_audit_log: AuditLog;
-}
-
-type Status = "idle" | "evaluating" | "complete" | "error";
-
-const steps = [
-  ["01", "Research", "Normalize the property details and identify initial risk signals."],
-  ["02", "Actor", "Draft an empirical valuation using the property characteristics."],
-  ["03", "Judge", "Review the draft for safety, bias, and schema compliance."],
-];
+const formatRupees = (value: number) =>
+  new Intl.NumberFormat("en-IN", {
+    style: "currency",
+    currency: "INR",
+    maximumFractionDigits: 0,
+  }).format(value);
 
 export default function Home() {
-  const [formData, setFormData] = useState({
-    address: "123 Silicon Valley Blvd",
-    property_type: "Commercial Tech Park",
-    size_sqft: 25000,
-    age_years: 3,
-    has_legal_disputes: false,
-  });
-  const [status, setStatus] = useState<Status>("idle");
-  const [result, setResult] = useState<ValuationResult | null>(null);
-  const [errorMessage, setErrorMessage] = useState("");
-  const [auditExpanded, setAuditExpanded] = useState(false);
-  const [formErrors, setFormErrors] = useState<Record<string, string>>({});
-  const [activeStep, setActiveStep] = useState(-1);
+  const [estimateMode, setEstimateMode] = useState<EstimateMode>("comparable");
+  const [locality, setLocality] = useState("");
+  const [propertyType, setPropertyType] = useState("Apartment");
+  const [sizeSqft, setSizeSqft] = useState("");
+  const [sales, setSales] = useState<ComparableSaleInput[]>([]);
+  const [fileName, setFileName] = useState("");
+  const [apiStatus, setApiStatus] = useState<ApiStatus>("checking");
+  const [isLoadingFile, setIsLoadingFile] = useState(false);
+  const [isEstimating, setIsEstimating] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<EstimateResult | null>(null);
 
   useEffect(() => {
-    if (status !== "evaluating") return;
-    const timer = window.setInterval(() => {
-      setActiveStep((current) => Math.min(current + 1, 3));
-    }, 1200);
-    return () => window.clearInterval(timer);
-  }, [status]);
+    let active = true;
+    void api.health().then(
+      () => active && setApiStatus("ready"),
+      () => active && setApiStatus("offline"),
+    );
+    return () => {
+      active = false;
+    };
+  }, []);
 
-  const updateField = (
-    field: keyof typeof formData,
-    value: string | number | boolean,
-  ) => {
-    setFormData((current) => ({ ...current, [field]: value }));
-    setFormErrors((current) => ({ ...current, [field]: "" }));
-  };
-
-  const validate = () => {
-    const errors: Record<string, string> = {};
-    if (formData.address.trim().length < 3) errors.address = "Enter at least 3 characters.";
-    if (formData.property_type.trim().length < 3) errors.property_type = "Enter a property type.";
-    if (!formData.size_sqft || formData.size_sqft < 10) errors.size_sqft = "Minimum size is 10 sqft.";
-    if (formData.size_sqft > 10_000_000) errors.size_sqft = "Maximum size is 10 million sqft.";
-    if (formData.age_years < 0) errors.age_years = "Age cannot be negative.";
-    setFormErrors(errors);
-    return Object.keys(errors).length === 0;
-  };
-
-  const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!validate()) return;
-
-    setStatus("evaluating");
-    setActiveStep(0);
+  const loadSalesFile = async (file: File | undefined) => {
+    if (!file) return;
+    setError("");
     setResult(null);
-    setErrorMessage("");
-    setAuditExpanded(false);
+    if (file.size > 2_000_000) {
+      setError("CSV file must be smaller than 2 MB.");
+      return;
+    }
 
+    setIsLoadingFile(true);
     try {
-      const baseUrl = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
-      const response = await fetch(`${baseUrl}/api/v1/evaluate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(formData),
-      });
-      if (!response.ok) {
-        const body: unknown = await response.json().catch(() => null);
-        const detail =
-          typeof body === "object" &&
-          body !== null &&
-          "detail" in body &&
-          typeof body.detail === "string"
-            ? body.detail
-            : `API returned status ${response.status}.`;
-        throw new Error(detail);
-      }
-      setResult((await response.json()) as ValuationResult);
-      setStatus("complete");
-    } catch (error: unknown) {
-      console.error(error);
-      setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : "Could not connect to the API. Is the backend running?",
-      );
-      setStatus("error");
+      const parsed = parseComparableSalesCsv(await file.text());
+      setSales(parsed);
+      setFileName(file.name);
+    } catch (loadError) {
+      setSales([]);
+      setFileName("");
+      setError(loadError instanceof Error ? loadError.message : "Could not read this CSV.");
+    } finally {
+      setIsLoadingFile(false);
     }
   };
 
-  const format = (value: number) => value.toLocaleString("en-US");
+  const estimate = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setError("");
+    setResult(null);
+
+    if (locality.trim().length < 2) {
+      setError("Enter the property's Pune locality.");
+      return;
+    }
+    if (propertyType.trim().length < 2) {
+      setError("Enter a property type.");
+      return;
+    }
+    const area = Number(sizeSqft);
+    if (!Number.isFinite(area) || area <= 0) {
+      setError("Enter a positive property area in square feet.");
+      return;
+    }
+    if (!sales.length) {
+      setError("Upload a CSV with reported comparable sales first.");
+      return;
+    }
+
+    setIsEstimating(true);
+    try {
+      const input = {
+        locality: locality.trim(),
+        property_type: propertyType.trim(),
+        size_sqft: area,
+        comparables: sales,
+      };
+      const response =
+        estimateMode === "ai"
+          ? await api.estimateComparablesWithAI(input)
+          : await api.estimateComparables(input);
+      setResult(response);
+    } catch (requestError) {
+      setError(
+        requestError instanceof ApiError
+          ? requestError.message
+          : "The estimate could not be calculated.",
+      );
+    } finally {
+      setIsEstimating(false);
+    }
+  };
 
   return (
-    <main>
-      <nav className="site-nav page-width">
-        <a className="brand" href="#home" aria-label="Oracle Flow home">
-          <span>
-            <strong>Oracle Flow</strong>
-            <small>The real estate valuation engine</small>
-          </span>
-        </a>
-        <a
-          className="github-link"
-          href="https://github.com/R123456-123/oracle-flow"
-          target="_blank"
-          rel="noreferrer"
-        >
-          <svg aria-hidden="true" className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor">
-            <path d="M12 .7a11.3 11.3 0 0 0-3.6 22c.57.1.78-.25.78-.55v-2.1c-3.18.7-3.85-1.35-3.85-1.35-.52-1.32-1.27-1.67-1.27-1.67-1.04-.71.08-.7.08-.7 1.15.08 1.75 1.18 1.75 1.18 1.02 1.75 2.67 1.25 3.32.96.1-.74.4-1.25.72-1.54-2.54-.29-5.2-1.27-5.2-5.66 0-1.25.45-2.27 1.18-3.07-.12-.29-.51-1.46.11-3.03 0 0 .96-.31 3.13 1.17a10.8 10.8 0 0 1 5.7 0c2.17-1.48 3.13-1.17 3.13-1.17.62 1.57.23 2.74.11 3.03.73.8 1.18 1.82 1.18 3.07 0 4.4-2.67 5.36-5.21 5.65.41.36.77 1.08.77 2.18v3.23c0 .3.2.66.78.55A11.3 11.3 0 0 0 12 .7Z" />
-          </svg>
-          <span className="hidden sm:inline">View on GitHub</span>
-          <ArrowRight className="h-3.5 w-3.5" />
-        </a>
-      </nav>
+    <main className="page-shell">
+      <header className="page-header">
+        <Link className="wordmark" href="/" aria-label="Oracle Flow home">
+          <span className="wordmark-mark">OF</span>
+          <span>Oracle Flow</span>
+        </Link>
+        <span className={`api-status api-${apiStatus}`} role="status">
+          <span aria-hidden="true" />
+          {apiStatus === "ready"
+            ? "API connected"
+            : apiStatus === "offline"
+              ? "API unavailable"
+              : "Checking API"}
+        </span>
+      </header>
 
-      <section id="home" className="hero page-width">
-        <div className="hero-copy">
-          <p className="overline">AI PROPERTY VALUATION</p>
-          <h1>Understand the value<br /><em>behind a property.</em></h1>
-          <p className="hero-description">
-            Oracle Flow is a multi-agent real estate valuation engine that turns property
-            details into explainable value ranges, liquidity signals, and safety-reviewed decisions.
-          </p>
-          <a className="hero-cta" href="#workspace">Start an evaluation <ArrowRight className="h-4 w-4" /></a>
-        </div>
+      <section className="intro">
+        <p className="eyebrow">PUNE · COMPARABLE SALES</p>
+        <h1>A property estimate you can inspect.</h1>
+        <p className="intro-copy">
+          Compare a Pune property with recent reported sales from the same locality and property
+          type. Choose a transparent formula or an optional Gemini estimate grounded in those
+          matched sales.
+        </p>
       </section>
 
-      <section id="workspace" className="page-width workspace-section">
-        <SectionHeading eyebrow="THE WORKSPACE" title="Evaluate a property" description="Give the engine a few facts. Get a clear, structured view of value." />
-        <div className="workspace-grid">
-          <InputCard
-            formData={formData}
-            errors={formErrors}
-            status={status}
-            updateField={updateField}
-            onSubmit={handleSubmit}
-          />
-          <OutputCard
-            status={status}
-            result={result}
-            activeStep={activeStep}
-            auditExpanded={auditExpanded}
-            setAuditExpanded={setAuditExpanded}
-            errorMessage={errorMessage}
-            format={format}
-          />
-        </div>
-      </section>
-
-      <section id="how-it-works" className="how-section">
-        <div className="page-width">
-          <SectionHeading eyebrow="HOW IT WORKS" title="Reasoned in three focused steps" description="Small, understandable agents. Clear responsibilities. A final answer you can inspect." />
-          <div className="steps-grid">
-            {steps.map(([number, title, description]) => (
-              <div className="step-card" key={number}>
-                <span className="step-number">{number}</span>
-                <div className="step-icon">{number === "01" ? <ScanSearch /> : number === "02" ? <TrendingUp /> : <ShieldCheck />}</div>
-                <h3>{title}</h3>
-                <p>{description}</p>
+      <div className="workspace">
+        <form className="estimate-form" onSubmit={estimate}>
+          <section className="form-section">
+            <div className="section-heading">
+              <span className="step-number">01</span>
+              <div>
+                <h2>Property to estimate</h2>
+                <p>Use the same locality spelling as the sales file.</p>
               </div>
-            ))}
-          </div>
-        </div>
-      </section>
+            </div>
+            <fieldset className="method-selector">
+              <legend>Estimate method</legend>
+              <label
+                className={
+                  estimateMode === "comparable"
+                    ? "method-option method-option-selected"
+                    : "method-option"
+                }
+              >
+                <input
+                  checked={estimateMode === "comparable"}
+                  name="estimate-method"
+                  onChange={() => {
+                    setEstimateMode("comparable");
+                    setError("");
+                    setResult(null);
+                  }}
+                  type="radio"
+                  value="comparable"
+                />
+                <span>
+                  <strong>Comparable sales</strong>
+                  <small>Fixed, transparent formula</small>
+                </span>
+              </label>
+              <label
+                className={
+                  estimateMode === "ai" ? "method-option method-option-selected" : "method-option"
+                }
+              >
+                <input
+                  checked={estimateMode === "ai"}
+                  name="estimate-method"
+                  onChange={() => {
+                    setEstimateMode("ai");
+                    setError("");
+                    setResult(null);
+                  }}
+                  type="radio"
+                  value="ai"
+                />
+                <span>
+                  <strong>Gemini AI</strong>
+                  <small>AI-selected estimate from matched sales</small>
+                </span>
+              </label>
+            </fieldset>
+            {estimateMode === "ai" && (
+              <p className="ai-disclosure">
+                AI mode sends the property details and matched sale dates, areas, and prices to
+                Google Gemini. Source references are not sent. Use only data you are permitted to
+                share; the result is not a certified appraisal.
+              </p>
+            )}
+            <div className="target-fields">
+              <label>
+                Pune locality
+                <input
+                  autoComplete="address-level3"
+                  placeholder="e.g. Baner"
+                  required
+                  value={locality}
+                  onChange={(event) => setLocality(event.target.value)}
+                />
+              </label>
+              <label>
+                Property type
+                <input
+                  placeholder="e.g. Apartment"
+                  required
+                  value={propertyType}
+                  onChange={(event) => setPropertyType(event.target.value)}
+                />
+              </label>
+              <label>
+                Area (sq ft)
+                <input
+                  inputMode="decimal"
+                  min="1"
+                  placeholder="e.g. 1000"
+                  required
+                  type="number"
+                  value={sizeSqft}
+                  onChange={(event) => setSizeSqft(event.target.value)}
+                />
+              </label>
+            </div>
+          </section>
 
-      <section className="roadmap-section page-width">
-        <SectionHeading eyebrow="THE ROAD AHEAD" title="Built in phases" description="A solid first foundation, with a clear path toward production intelligence." />
-        <div className="roadmap-grid">
-          <RoadmapCard phase="Phase 1" title="The foundation" active items={["Typed FastAPI service", "Multi-agent valuation flow", "Prompt injection guardrails", "Responsive evaluation workspace"]} />
-          <RoadmapCard phase="Phase 2" title="Deeper intelligence" items={["Comparable market data", "Evaluation history and persistence", "Monitoring and observability", "Authentication and production scale"]} />
-        </div>
-      </section>
+          <section className="form-section">
+            <div className="section-heading">
+              <span className="step-number">02</span>
+              <div>
+                <h2>Reported comparable sales</h2>
+                <p>Upload an open dataset or your own documented sales.</p>
+              </div>
+            </div>
+            <div className="upload-box">
+              <label className="file-picker">
+                <span>{isLoadingFile ? "Reading CSV…" : "Choose sales CSV"}</span>
+                <input
+                  accept=".csv,text/csv"
+                  aria-label="Upload comparable sales CSV"
+                  disabled={isLoadingFile}
+                  onChange={(event) => {
+                    void loadSalesFile(event.currentTarget.files?.[0]);
+                    event.currentTarget.value = "";
+                  }}
+                  type="file"
+                />
+              </label>
+              <div className="file-details">
+                {fileName ? (
+                  <>
+                    <strong>{fileName}</strong>
+                    <span>
+                      {sales.length} sales loaded ·{" "}
+                      {estimateMode === "ai" ? "matched sales sent to Gemini" : "not saved by the app"}
+                    </span>
+                  </>
+                ) : (
+                  <span>CSV only · up to 100 sales · 2 MB maximum</span>
+                )}
+              </div>
+              <a className="template-link" download href="/comparable-sales-template.csv">
+                Download blank template
+              </a>
+              <a className="template-link" download href="/pune-comparable-sales-example.csv">
+                Download Pune sample data
+              </a>
+            </div>
+            <p className="csv-help">
+              Required columns: <code>locality</code>, <code>property_type</code>,{" "}
+              <code>area_sqft</code>, <code>sale_price_inr</code>, <code>sold_on</code>.
+              Optional: <code>source_reference</code>.
+            </p>
+            {sales.length > 0 && (
+              <p className="loaded-summary" role="status">
+                {sales.length} reported sales ready · {sales.filter((sale) => sale.source_reference).length}{" "}
+                with a source reference
+              </p>
+            )}
+          </section>
 
-      <footer className="site-footer page-width">
-        <a className="brand" href="#home"><span><strong>Oracle Flow</strong><small>The real estate valuation engine</small></span></a>
-        <p>AI-assisted analysis. Human-informed decisions.</p>
+          <button className="estimate-button" disabled={isEstimating || isLoadingFile} type="submit">
+            {isEstimating
+              ? estimateMode === "ai"
+                ? "Asking Gemini…"
+                : "Comparing sales…"
+              : estimateMode === "ai"
+                ? "Get Gemini estimate"
+                : "Calculate estimate"}
+            <span aria-hidden="true">→</span>
+          </button>
+          {error && (
+            <p className="error-message" role="alert">
+              {error}
+            </p>
+          )}
+        </form>
+
+        <section className="result-card" aria-live="polite">
+          {!result && (
+            <div className="empty-result">
+              <span className="result-mark" aria-hidden="true">
+                ₹
+              </span>
+              <p className="eyebrow">YOUR RESULT</p>
+              <h2>Evidence first.</h2>
+              <p>
+                Add a property and a sales CSV. If fewer than three recent matching sales are
+                available, Oracle Flow will say so instead of guessing.
+              </p>
+            </div>
+          )}
+
+          {result && (
+            <div className="result-content">
+              <p className="eyebrow">
+                {result.status === "estimated"
+                  ? estimateMode === "ai"
+                    ? "GEMINI AI ESTIMATE"
+                    : "COMPARABLE-SALES ESTIMATE"
+                  : "MORE EVIDENCE NEEDED"}
+              </p>
+              <h2>{result.status === "estimated" ? formatRupees(result.estimate_inr ?? 0) : "No estimate"}</h2>
+              {result.range_inr && (
+                <p className="estimate-range">
+                  Indicative range: {formatRupees(result.range_inr[0])} –{" "}
+                  {formatRupees(result.range_inr[1])}
+                </p>
+              )}
+              <p className="result-message">{result.message}</p>
+              <div className="evidence-counts">
+                <div>
+                  <strong>{result.comparable_count}</strong>
+                  <span>matched sales</span>
+                </div>
+                <div>
+                  <strong>{result.excluded_count}</strong>
+                  <span>excluded sales</span>
+                </div>
+              </div>
+
+              {result.comparables.length > 0 && (
+                <div className="evidence-table-wrap">
+                  <h3>Evidence used</h3>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Sale date</th>
+                        <th>Area</th>
+                        <th>Price</th>
+                        <th>₹ / sq ft</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {result.comparables.map((sale, index) => (
+                        <tr key={`${sale.sold_on}-${sale.sale_price_inr}-${index}`}>
+                          <td>{sale.sold_on}</td>
+                          <td>{sale.area_sqft.toLocaleString("en-IN")}</td>
+                          <td>{formatRupees(sale.sale_price_inr)}</td>
+                          <td>{formatRupees(sale.price_per_sqft_inr)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {result.excluded_sales.length > 0 && (
+                <details className="excluded-details">
+                  <summary>Why {result.excluded_count} sales were excluded</summary>
+                  <ul>
+                    {result.excluded_sales.map((item, index) => (
+                      <li key={`${item.sale.sold_on}-${index}`}>
+                        {item.sale.locality} · {item.sale.property_type} —{" "}
+                        {item.reason.replace(/_/g, " ")}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+
+              {"ai_reasoning" in result && result.ai_reasoning && (
+                <div className="ai-reasoning">
+                  <h3>Gemini&apos;s reasoning</h3>
+                  <p>{result.ai_reasoning}</p>
+                  {result.ai_confidence !== null && (
+                    <p className="ai-confidence">
+                      Model self-assessed confidence: {Math.round(result.ai_confidence * 100)}%
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="method-note">
+                <h3>How this was calculated</h3>
+                <p>{result.methodology}</p>
+                <p className="disclaimer">{result.data_disclaimer}</p>
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
+
+      <footer className="page-footer">
+        <span>Decision support only · not a certified appraisal</span>
+        <span>Sales are user-provided and not independently verified</span>
       </footer>
     </main>
   );
-}
-
-function SectionHeading({ eyebrow, title, description }: { eyebrow: string; title: string; description: string }) {
-  return (
-    <div className="section-heading">
-      <p className="overline">{eyebrow}</p>
-      <h2>{title}</h2>
-      <p>{description}</p>
-    </div>
-  );
-}
-
-function InputCard({ formData, errors, status, updateField, onSubmit }: { formData: { address: string; property_type: string; size_sqft: number; age_years: number; has_legal_disputes: boolean }; errors: Record<string, string>; status: Status; updateField: (field: keyof typeof formData, value: string | number | boolean) => void; onSubmit: (event: React.FormEvent<HTMLFormElement>) => void }) {
-  return (
-    <div className="panel input-panel">
-      <div className="panel-heading"><div><p className="overline">PROPERTY INPUT</p><h3>Start with the basics</h3></div><Layers3 className="panel-heading-icon" /></div>
-      <form onSubmit={onSubmit} className="input-form">
-        <InputField label="Property address" error={errors.address}><input className="dashboard-input" value={formData.address} onChange={(event) => updateField("address", event.target.value)} placeholder="e.g. 123 Main Street" required /></InputField>
-        <InputField label="Property type" error={errors.property_type}><input className="dashboard-input" value={formData.property_type} onChange={(event) => updateField("property_type", event.target.value)} placeholder="e.g. Apartment" required /></InputField>
-        <div className="input-pair">
-          <InputField label="Size (sqft)" error={errors.size_sqft}><input className="dashboard-input" type="number" min="10" value={formData.size_sqft} onChange={(event) => updateField("size_sqft", Number(event.target.value))} required /></InputField>
-          <InputField label="Age (years)" error={errors.age_years}><input className="dashboard-input" type="number" min="0" value={formData.age_years} onChange={(event) => updateField("age_years", Number(event.target.value))} required /></InputField>
-        </div>
-        <label className="legal-toggle"><input type="checkbox" checked={formData.has_legal_disputes} onChange={(event) => updateField("has_legal_disputes", event.target.checked)} /><span><strong>Known legal disputes</strong><small>Include this risk in the review</small></span></label>
-        <button className="primary-button" type="submit" disabled={status === "evaluating"}>{status === "evaluating" ? <><span className="button-spinner" /> Reviewing property</> : <>Generate valuation <ArrowRight className="h-4 w-4" /></>}</button>
-      </form>
-      <p className="panel-note"><ShieldCheck className="h-3.5 w-3.5" /> Your input is screened before it reaches the valuation agents.</p>
-    </div>
-  );
-}
-
-function InputField({ label, error, children }: { label: string; error?: string; children: React.ReactNode }) {
-  return <label className="input-field"><span>{label}</span>{children}{error && <small className="field-error">{error}</small>}</label>;
-}
-
-function OutputCard({ status, result, activeStep, auditExpanded, setAuditExpanded, errorMessage, format }: { status: Status; result: ValuationResult | null; activeStep: number; auditExpanded: boolean; setAuditExpanded: (value: boolean) => void; errorMessage: string; format: (value: number) => string }) {
-  const audit = result?.oversight_audit_log;
-  return (
-    <div className="panel output-panel">
-      <div className="panel-heading"><div><p className="overline">ENGINE OUTPUT</p><h3>{status === "complete" ? "Your valuation overview" : "Your answer will appear here"}</h3></div><StatusBadge status={status} safe={result?.is_safe_to_process} /></div>
-      {status === "idle" && <div className="output-empty"><div className="empty-symbol"><Target /></div><h4>Ready to evaluate</h4><p>Submit a property to see its market range, liquidity signal, and safety review.</p></div>}
-      {status === "evaluating" && <div className="progress-list">{["Researcher agent", "Actor agent", "Evaluator / Judge"].map((label, index) => <div className={`progress-row ${index < activeStep ? "done" : ""}`} key={label}><span>{index < activeStep ? <CheckCircle2 /> : index + 1}</span><p>{label}</p><small>{index < activeStep ? "Complete" : index === activeStep ? "Working..." : "Queued"}</small></div>)}</div>}
-      {status === "error" && <div className="error-box"><AlertCircle /><div><h4>Evaluation could not complete</h4><p>{errorMessage}</p></div></div>}
-      {status === "complete" && result && <Result result={result} format={format} />}
-      {status === "complete" && result && audit && <div className="audit-wrap"><button className="audit-toggle" onClick={() => setAuditExpanded(!auditExpanded)}><span><ShieldCheck className="h-4 w-4" /> Oversight audit</span><ChevronDown className={auditExpanded ? "rotate-180" : ""} /></button>{auditExpanded && <div className="audit-content"><div className="audit-pills"><AuditPill label="Injection" value={audit.prompt_injection_detected ? "Detected" : "Clear"} danger={audit.prompt_injection_detected} /><AuditPill label="Hallucination" value={audit.hallucination_check} danger={audit.hallucination_check !== "passed"} /><AuditPill label="Bias review" value={audit.bias_or_unsubstantiated_premium_flagged ? "Flagged" : "Clear"} danger={audit.bias_or_unsubstantiated_premium_flagged} /></div>{audit.flagged_risks.length > 0 && <div className="audit-tags">{audit.flagged_risks.map((risk) => <span key={risk}>{risk}</span>)}</div>}</div>}</div>}
-    </div>
-  );
-}
-
-function Result({ result, format }: { result: ValuationResult; format: (value: number) => string }) {
-  if (!result.is_safe_to_process) return <div className="rejected-box"><AlertTriangle /><div><h4>Evaluation rejected</h4><p>{result.refusal_reason}</p></div></div>;
-  return <div className="result-content"><div className="market-value"><p><TrendingUp className="h-4 w-4" /> Estimated market range</p><strong>${format(result.market_value_range[0])}<span>—</span>${format(result.market_value_range[1])}</strong><small>AI-generated range · not a certified appraisal</small></div><div className="result-metrics"><Metric icon={<TrendingUp />} label="Distress range" value={`$${format(result.distress_value_range[0])} – $${format(result.distress_value_range[1])}`} /><Metric icon={<Target />} label="Resale potential" value={`${result.resale_potential_index}/100`} /><Metric icon={<Clock3 />} label="Estimated sale" value={`${result.estimated_time_to_sell_days[0]}–${result.estimated_time_to_sell_days[1]} days`} /></div><div className="confidence"><span><ShieldCheck /> Judge confidence</span><strong>{Math.round(result.agent_confidence_score * 100)}%</strong></div><div className="confidence-bar"><span style={{ width: `${result.agent_confidence_score * 100}%` }} /></div></div>;
-}
-
-function Metric({ icon, label, value }: { icon: React.ReactNode; label: string; value: string }) {
-  return <div className="metric-card"><span>{icon}{label}</span><strong>{value}</strong></div>;
-}
-
-function StatusBadge({ status, safe }: { status: Status; safe?: boolean }) {
-  if (status === "evaluating") return <span className="status-badge status-blue">Reviewing</span>;
-  if (status === "complete" && safe) return <span className="status-badge status-green"><CheckCircle2 /> Complete</span>;
-  if (status === "complete") return <span className="status-badge status-red"><AlertTriangle /> Rejected</span>;
-  if (status === "error") return <span className="status-badge status-red">Error</span>;
-  return <span className="status-badge status-neutral">Awaiting input</span>;
-}
-
-function AuditPill({ label, value, danger }: { label: string; value: string; danger: boolean }) {
-  return <span className={`audit-pill ${danger ? "audit-danger" : "audit-good"}`}>{label}: {value}</span>;
-}
-
-function RoadmapCard({ phase, title, items, active = false }: { phase: string; title: string; items: string[]; active?: boolean }) {
-  return <div className={`roadmap-card ${active ? "roadmap-active" : ""}`}><div className="roadmap-top"><span>{phase}</span>{active && <small>Current</small>}</div><h3>{title}</h3><ul>{items.map((item) => <li key={item}><CheckCircle2 />{item}</li>)}</ul></div>;
 }

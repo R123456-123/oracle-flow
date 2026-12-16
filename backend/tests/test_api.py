@@ -66,6 +66,13 @@ class TestHealthEndpoints:
         assert resp.status_code == 200
         assert resp.json() == {"status": "healthy"}
 
+    @pytest.mark.asyncio
+    async def test_readiness_checks_database(self, client):
+        async with client as c:
+            resp = await c.get("/health/ready")
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "healthy"}
+
 
 # ── Input Validation (no LLM needed) ───────────────────────────────────────
 

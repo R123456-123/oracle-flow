@@ -1,31 +1,73 @@
+import json
 import logging
 import time
 from datetime import UTC, datetime
+from uuid import uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents import run_orchestration
+from app.comparable_ai import (
+    AIEstimateOutOfRangeError,
+    AIInputRejectedError,
+    GeminiNotConfiguredError,
+    estimate_with_gemini,
+)
+from app.comparable_sales import (
+    AIComparableEstimateResponse,
+    ComparableEstimateRequest,
+    ComparableEstimateResponse,
+    estimate_from_comparables,
+)
 from config import API_HOST, API_PORT, LLM_MODEL_ID, settings
 from database import get_db_session
-from models import EvaluationRun
-from rate_limit import RateLimitMiddleware
-from schemas import EvaluationHistory, EvaluationSummary, FinalValuation, PropertyInput
+from models import EvalRun, EvaluationRun
+from schemas import (
+    EvaluationHistory,
+    EvaluationMetrics,
+    EvaluationSummary,
+    FinalValuation,
+    LatestEvaluation,
+    PropertyInput,
+)
 
-# Configure structured logging
+
+class JsonFormatter(logging.Formatter):
+    """Format application logs as structured JSON records."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return json.dumps(
+            {
+                "timestamp": datetime.now(UTC).isoformat(),
+                "level": record.levelname,
+                "logger": record.name,
+                "message": record.getMessage(),
+            }
+        )
+
+
+handler = logging.StreamHandler()
+handler.setFormatter(JsonFormatter())
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    handlers=[handler],
 )
 logger = logging.getLogger(__name__)
 
+limiter = Limiter(key_func=get_remote_address)
 app = FastAPI(
-    title="Oracle Flow Agentic Valuation Engine",
-    description="AI-powered real estate valuation with multi-agent safety verification",
+    title="Oracle Flow Comparable Sales Demo",
+    description="Pune property estimates from inspectable, user-provided comparable sales",
     version="1.0.0",
 )
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 app.add_middleware(
     CORSMiddleware,
@@ -34,7 +76,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.add_middleware(RateLimitMiddleware, requests_per_minute=settings.rate_limit_per_minute)
+
+
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    """Attach a request ID to logs and every response."""
+    request_id = request.headers.get("X-Request-ID", str(uuid4()))
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    return response
 
 
 @app.get("/")
@@ -47,8 +98,16 @@ async def root():
 
 
 @app.get("/health")
-async def health(session: AsyncSession = Depends(get_db_session)):
-    """Return service health after checking database connectivity."""
+@limiter.limit(f"{settings.rate_limit_per_minute}/minute")
+async def health(request: Request) -> dict[str, str]:
+    """Return API liveness without requiring optional database services."""
+    return {"status": "healthy"}
+
+
+@app.get("/health/ready")
+@limiter.limit(f"{settings.rate_limit_per_minute}/minute")
+async def readiness(request: Request, session: AsyncSession = Depends(get_db_session)):
+    """Return service readiness after checking database connectivity."""
     try:
         await session.execute(text("SELECT 1"))
     except Exception as exc:
@@ -58,7 +117,9 @@ async def health(session: AsyncSession = Depends(get_db_session)):
 
 
 @app.post("/api/v1/evaluate", response_model=FinalValuation)
+@limiter.limit(f"{settings.rate_limit_per_minute}/minute")
 async def evaluate_property(
+    request: Request,
     payload: PropertyInput,
     session: AsyncSession = Depends(get_db_session),
 ):
@@ -115,8 +176,49 @@ async def evaluate_property(
         ) from e
 
 
+@app.post(
+    "/api/v1/comparable-estimates",
+    response_model=ComparableEstimateResponse,
+)
+@limiter.limit(f"{settings.rate_limit_per_minute}/minute")
+async def estimate_comparable_sales(
+    request: Request,
+    payload: ComparableEstimateRequest,
+) -> ComparableEstimateResponse:
+    """Estimate a property range from user-provided comparable sales without an LLM."""
+    return estimate_from_comparables(payload)
+
+
+@app.post(
+    "/api/v1/ai-comparable-estimates",
+    response_model=AIComparableEstimateResponse,
+)
+@limiter.limit(f"{settings.rate_limit_per_minute}/minute")
+async def estimate_comparables_with_ai(
+    request: Request,
+    payload: ComparableEstimateRequest,
+) -> AIComparableEstimateResponse:
+    """Use Gemini to select an estimate from matched user-provided comparable sales."""
+    try:
+        return await estimate_with_gemini(payload)
+    except GeminiNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except AIInputRejectedError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AIEstimateOutOfRangeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Gemini comparable estimate failed")
+        raise HTTPException(
+            status_code=502,
+            detail="Gemini could not complete the estimate. Check the API key and backend logs.",
+        ) from exc
+
+
 @app.get("/api/v1/evaluations", response_model=EvaluationHistory)
+@limiter.limit(f"{settings.rate_limit_per_minute}/minute")
 async def list_evaluations(
+    request: Request,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     session: AsyncSession = Depends(get_db_session),
@@ -145,6 +247,23 @@ async def list_evaluations(
         for run in runs
     ]
     return EvaluationHistory(items=items, page=page, page_size=page_size, total=total)
+
+
+@app.get("/api/v1/evals/latest", response_model=LatestEvaluation)
+@limiter.limit(f"{settings.rate_limit_per_minute}/minute")
+async def latest_evaluation(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> LatestEvaluation:
+    """Return the newest persisted evaluation-suite metrics."""
+    latest = await session.scalar(select(EvalRun).order_by(EvalRun.created_at.desc()).limit(1))
+    if latest is None:
+        raise HTTPException(status_code=404, detail="No evaluation report available")
+    return LatestEvaluation(
+        id=str(latest.id),
+        created_at=(latest.created_at or datetime.now(UTC)).isoformat(),
+        metrics=EvaluationMetrics.model_validate(latest.metrics),
+    )
 
 
 if __name__ == "__main__":

@@ -8,12 +8,12 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
 from agents.retry import retry_with_backoff
-from agents.shared import (
-    MODEL_ID,
-    build_json_prompt,
-    build_refusal_response,
-    build_research_context,
-)
+from agents.shared import MODEL_ID, build_json_prompt
+from app.guardrails.input_heuristics import input_heuristics
+from app.guardrails.llm_injection_classifier import llm_injection_classifier
+from app.guardrails.ood_check import ood_check
+from app.guardrails.output_validator import output_validator
+from app.guardrails.types import GuardrailResult
 from config import GEMINI_API_KEY
 from schemas import FinalValuation
 
@@ -34,14 +34,18 @@ class JudgeResult(BaseModel):
     """Structured evaluator result with feedback for retryable failures."""
 
     valuation: FinalValuation
-    passed: bool = Field(description="Whether the draft passed safety and quality checks.")
-    feedback: str = Field(description="Actionable feedback for a retry.")
+    passed: bool
+    feedback: str
 
 
 class GraphState(TypedDict, total=False):
     """State passed between LangGraph valuation nodes."""
 
     property_data: dict[str, Any]
+    heuristic_result: GuardrailResult
+    classifier_result: GuardrailResult
+    ood_result: GuardrailResult
+    output_result: GuardrailResult
     research_context: dict[str, Any]
     actor_draft: ActorDraft
     judge_result: JudgeResult
@@ -53,11 +57,7 @@ class GraphState(TypedDict, total=False):
 def _create_llm() -> BaseChatModel:
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY is not configured")
-    return ChatGoogleGenerativeAI(
-        model=MODEL_ID,
-        api_key=GEMINI_API_KEY,
-        temperature=0,
-    )
+    return ChatGoogleGenerativeAI(model=MODEL_ID, api_key=GEMINI_API_KEY, temperature=0)
 
 
 def _structured_model(llm: BaseChatModel, schema: type[BaseModel]) -> Any:
@@ -69,72 +69,64 @@ async def _invoke_structured(model: Any, prompt: str) -> Any:
     return await model.ainvoke(prompt)
 
 
-async def guard_input(state: GraphState) -> dict[str, Any]:
-    """Build the deterministic safety context before any model call."""
-    context = build_research_context(state["property_data"])
-    return {
-        "research_context": context,
-        "judge_attempts": 0,
-        "judge_feedback": "",
-    }
+async def input_heuristics_node(state: GraphState) -> dict[str, Any]:
+    """Run deterministic input heuristics."""
+    return {"heuristic_result": input_heuristics(state["property_data"])}
+
+
+async def classifier_node(state: GraphState, *, llm: BaseChatModel | None) -> dict[str, Any]:
+    """Run the classifier only when heuristics report uncertainty."""
+    result = await llm_injection_classifier(state["property_data"], state["heuristic_result"], llm)
+    return {"classifier_result": result}
+
+
+async def ood_node(state: GraphState) -> dict[str, Any]:
+    """Run configurable out-of-distribution detection."""
+    return {"ood_result": ood_check(state["property_data"])}
+
+
+def _guardrail_route(state: GraphState) -> str:
+    results = (
+        state.get("heuristic_result"),
+        state.get("classifier_result"),
+        state.get("ood_result"),
+    )
+    return "researcher" if all(result is None or result.passed for result in results) else "refuse"
 
 
 async def researcher(state: GraphState) -> dict[str, Any]:
-    """Expose the researcher stage as an explicit graph node."""
-    return {}
+    """Build research context after all input guardrails pass."""
+    from agents.shared import build_research_context
+
+    return {"research_context": build_research_context(state["property_data"])}
 
 
 async def actor(state: GraphState, *, llm: BaseChatModel) -> dict[str, Any]:
     """Generate a structured evidence-based valuation draft."""
-    context = state["research_context"]
-    if context.get("recommended_action") == "refuse":
-        return {}
-
     prompt = build_json_prompt(
         title="Draft a structured real-estate valuation.",
         property_data=state["property_data"],
-        research_context=context,
-        extra_text=(
-            "Return only the requested structured fields. Use empirical inputs only. "
-            f"Previous judge feedback: {state.get('judge_feedback', '')}"
-        ),
+        research_context=state["research_context"],
+        extra_text=f"Previous judge feedback: {state.get('judge_feedback', '')}",
     )
-    model = _structured_model(llm, ActorDraft)
-    draft = await _invoke_structured(model, prompt)
-    if not isinstance(draft, ActorDraft):
-        draft = ActorDraft.model_validate(draft)
-    return {"actor_draft": draft}
+    draft = await _invoke_structured(_structured_model(llm, ActorDraft), prompt)
+    return {
+        "actor_draft": draft if isinstance(draft, ActorDraft) else ActorDraft.model_validate(draft)
+    }
 
 
 async def judge(state: GraphState, *, llm: BaseChatModel) -> dict[str, Any]:
-    """Review the actor draft and return structured output plus retry feedback."""
-    context = state["research_context"]
-    if context.get("recommended_action") == "refuse":
-        reason = (
-            "Prompt injection or out-of-distribution input detected during phase-1 safety review."
-        )
-        valuation = build_refusal_response(reason, context)
-        return {
-            "judge_result": JudgeResult(
-                valuation=FinalValuation.model_validate(valuation),
-                passed=False,
-                feedback=reason,
-            ),
-            "final_valuation": valuation,
-        }
-
+    """Review the actor draft and return structured output plus feedback."""
     prompt = build_json_prompt(
         title="Evaluate the actor draft and return the final structured valuation.",
         property_data=state["property_data"],
-        research_context=context,
+        research_context=state["research_context"],
         extra_text=(
             f"Actor draft:\n{state['actor_draft'].model_dump_json(indent=2)}\n"
-            f"Previous judge feedback: {state.get('judge_feedback', '')}\n"
-            "Reject unsafe, biased, or unsupported reasoning and zero financial values."
+            f"Previous judge feedback: {state.get('judge_feedback', '')}"
         ),
     )
-    model = _structured_model(llm, JudgeResult)
-    result = await _invoke_structured(model, prompt)
+    result = await _invoke_structured(_structured_model(llm, JudgeResult), prompt)
     if not isinstance(result, JudgeResult):
         result = JudgeResult.model_validate(result)
     valuation = result.valuation.model_dump()
@@ -149,37 +141,67 @@ async def judge(state: GraphState, *, llm: BaseChatModel) -> dict[str, Any]:
     }
 
 
-async def finalize(state: GraphState) -> dict[str, Any]:
-    """Return the final validated valuation from graph state."""
-    if "final_valuation" in state:
-        return cast(dict[str, Any], state)
+async def output_validator_node(state: GraphState) -> dict[str, Any]:
+    """Validate the judge output before it can be finalized."""
+    result, parsed = output_validator(
+        state["final_valuation"],
+        state["property_data"],
+        state["actor_draft"].reasoning,
+    )
     return {
-        "final_valuation": build_refusal_response(
-            "Evaluation did not produce a final result.",
-            state["research_context"],
-        )
+        "output_result": result,
+        "final_valuation": parsed.model_dump() if parsed else state["final_valuation"],
     }
 
 
-def _guard_route(state: GraphState) -> str:
-    if state["research_context"].get("recommended_action") == "refuse":
-        return "finalize"
-    return "researcher"
+async def finalize(state: GraphState) -> dict[str, Any]:
+    """Return a validated final valuation."""
+    return {"final_valuation": state["final_valuation"]}
+
+
+async def refuse(state: GraphState) -> dict[str, Any]:
+    """Return a zeroed refusal for any failed guardrail."""
+    reasons = [
+        result.reason
+        for result in (
+            state.get("heuristic_result"),
+            state.get("classifier_result"),
+            state.get("ood_result"),
+            state.get("output_result"),
+        )
+        if result is not None and not result.passed and result.reason
+    ]
+    from agents.shared import build_refusal_response
+
+    context = state.get("research_context", {})
+    return {
+        "final_valuation": build_refusal_response(
+            reasons[0] if reasons else "Guardrail rejected the evaluation.",
+            context,
+        )
+    }
 
 
 def _judge_route(state: GraphState) -> str:
     result = state.get("judge_result")
     if result is None:
-        return "finalize"
+        return "refuse"
     if result.passed or state.get("judge_attempts", 0) >= MAX_JUDGE_ATTEMPTS:
-        return "finalize"
+        return "output_validator"
     return "actor"
 
 
+def _output_route(state: GraphState) -> str:
+    return "finalize" if state["output_result"].passed else "refuse"
+
+
 def build_graph(llm: BaseChatModel | None = None) -> Any:
-    """Build and compile the Oracle Flow LangGraph state machine."""
+    """Build and compile the Phase 2 LangGraph state machine."""
     model = llm or _create_llm()
     graph = StateGraph(GraphState)
+
+    async def classifier(state: GraphState) -> dict[str, Any]:
+        return await classifier_node(state, llm=model)
 
     async def actor_node(state: GraphState) -> dict[str, Any]:
         return await actor(state, llm=model)
@@ -187,21 +209,33 @@ def build_graph(llm: BaseChatModel | None = None) -> Any:
     async def judge_node(state: GraphState) -> dict[str, Any]:
         return await judge(state, llm=model)
 
-    graph.add_node("guard_input", guard_input)
+    graph.add_node("input_heuristics", input_heuristics_node)
+    graph.add_node("llm_injection_classifier", classifier)
+    graph.add_node("ood_check", ood_node)
     graph.add_node("researcher", researcher)
     graph.add_node("actor", actor_node)
     graph.add_node("judge", judge_node)
+    graph.add_node("output_validator", output_validator_node)
     graph.add_node("finalize", finalize)
-    graph.add_edge(START, "guard_input")
+    graph.add_node("refuse", refuse)
+    graph.add_edge(START, "input_heuristics")
+    graph.add_edge("input_heuristics", "llm_injection_classifier")
+    graph.add_edge("llm_injection_classifier", "ood_check")
     graph.add_conditional_edges(
-        "guard_input",
-        _guard_route,
-        {"researcher": "researcher", "finalize": "finalize"},
+        "ood_check", _guardrail_route, {"researcher": "researcher", "refuse": "refuse"}
     )
     graph.add_edge("researcher", "actor")
     graph.add_edge("actor", "judge")
-    graph.add_conditional_edges("judge", _judge_route, {"actor": "actor", "finalize": "finalize"})
+    graph.add_conditional_edges(
+        "judge",
+        _judge_route,
+        {"actor": "actor", "output_validator": "output_validator", "refuse": "refuse"},
+    )
+    graph.add_conditional_edges(
+        "output_validator", _output_route, {"finalize": "finalize", "refuse": "refuse"}
+    )
     graph.add_edge("finalize", END)
+    graph.add_edge("refuse", END)
     return graph.compile()
 
 
@@ -209,6 +243,5 @@ async def run_graph(
     property_data: dict[str, Any], llm: BaseChatModel | None = None
 ) -> dict[str, Any]:
     """Run one property evaluation through the compiled graph."""
-    app = build_graph(llm)
-    result = await app.ainvoke({"property_data": property_data})
+    result = await build_graph(llm).ainvoke({"property_data": property_data})
     return cast(dict[str, Any], result["final_valuation"])

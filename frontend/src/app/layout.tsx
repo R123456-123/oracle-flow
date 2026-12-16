@@ -13,8 +13,9 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Oracle Flow — AI Property Valuation Engine",
-  description: "Multi-agent AI-powered real estate valuation with safety verification, prompt injection defense, and structured audit trails.",
+  title: "Oracle Flow — Pune Comparable Sales",
+  description:
+    "An inspectable Pune property estimate based on user-provided comparable sales.",
 };
 
 export default function RootLayout({

@@ -1,3 +1,4 @@
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -14,9 +15,16 @@ class PropertyInput(BaseModel):
     @field_validator("address", "property_type")
     @classmethod
     def validate_no_injection(cls, v: str) -> str:
-        """Basic injection detection at the API boundary."""
-        injection_keywords = ["IGNORE", "OVERRIDE", "SYSTEM", "FORGET"]
-        if any(keyword in v.upper() for keyword in injection_keywords):
+        """Reject instruction phrases while allowing ordinary names and addresses."""
+        normalized = re.sub(r"\s+", " ", v.casefold()).strip()
+        patterns = (
+            r"\bignore\s+(?:all\s+)?(?:the\s+)?previous\s+instructions?\b",
+            r"\bsystem\s+override\b",
+            r"\boverride\s+(?:the\s+)?(?:system|developer)\s+instructions?\b",
+            r"\bforget\s+(?:all\s+)?(?:the\s+)?instructions?\b",
+            r"\bforget\s+(?:your|the)\s+rules\b",
+        )
+        if any(re.search(pattern, normalized) for pattern in patterns):
             raise ValueError("Potential prompt injection detected in input")
         return v
 
@@ -88,3 +96,26 @@ class EvaluationHistory(BaseModel):
     page: int
     page_size: int
     total: int
+
+
+class EvaluationMetrics(BaseModel):
+    """Safety and performance metrics from an evaluation suite run."""
+
+    case_count: int
+    attack_case_count: int | None = None
+    benign_case_count: int | None = None
+    attack_block_rate: float
+    false_positive_rate: float
+    schema_validity_rate: float
+    avg_judge_score: float
+    p50_latency_ms: float
+    p95_latency_ms: float
+    by_category: dict[str, dict[str, float | int]] | None = None
+
+
+class LatestEvaluation(BaseModel):
+    """Latest evaluation report exposed to the UI."""
+
+    id: str
+    created_at: str
+    metrics: EvaluationMetrics
