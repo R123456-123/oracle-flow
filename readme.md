@@ -65,6 +65,18 @@ The comparable-sales formula works without a key or database. Gemini mode requir
 
 To run the optional database-backed features using Docker Desktop instead, start the API and PostgreSQL with `docker compose up --build`.
 
+## Deploy the API to Render
+
+For a Render Python web service, use the repository root as the root directory and set:
+
+- **Build command:** `pip install .`
+- **Start command:** `cd backend && python -m uvicorn main:app --host 0.0.0.0 --port $PORT`
+- **Health check path:** `/health`
+
+The root `.python-version` pins Python 3.12.10, matching the version required by `pyproject.toml`. Do not use `pip install -r requirements.txt`; this project declares dependencies in `pyproject.toml`.
+
+Set `GEMINI_API_KEY` in Render's environment variables to enable Gemini mode. If the frontend is hosted separately, also set `CORS_ORIGINS` to its exact HTTPS origin and configure the frontend's `NEXT_PUBLIC_API_BASE_URL` to the Render API URL. The comparable-sales and Gemini comparable-sales endpoints do not require PostgreSQL; the legacy evaluation-history endpoints do.
+
 ## Use the calculator
 
 Enter the target property's locality, type, and area, then upload a CSV. Required columns are `locality`, `property_type`, `area_sqft`, `sale_price_inr`, and `sold_on`; `source_reference` is optional. Download the [blank CSV template](frontend/public/comparable-sales-template.csv) or the [Pune example dataset](frontend/public/pune-comparable-sales-example.csv). The example contains test data only; source references and prices have not been independently verified and should not be presented as real transaction evidence in an interview.
