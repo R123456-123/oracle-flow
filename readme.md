@@ -2,6 +2,34 @@
 
 Oracle Flow estimates a Pune property's value from recent, user-provided comparable sales. The main demo is a transparent calculator: it shows which sales matched, which were excluded, and how the estimate was calculated. It does not invent or independently verify sale data.
 
+## Architecture
+
+```mermaid
+flowchart TD
+    User[User] --> UI[Next.js app<br/>CSV upload and method choice]
+    UI --> API[FastAPI]
+    API --> Match[Validate and match recent sales<br/>same locality and property type]
+    Match --> Enough{At least 3 matched sales?}
+    Enough -->|No| Insufficient[Return insufficient-data result]
+    Enough -->|Yes| Mode{Selected method}
+    Mode -->|Comparable sales| Formula[Calculate median estimate<br/>and inclusive Q1-Q3 range]
+    Mode -->|Gemini AI| Guardrails[Input heuristics<br/>conditional injection classifier<br/>out-of-domain check]
+    Guardrails -->|Safe| Gemini[Gemini selects an estimate<br/>within the evidence range]
+    Guardrails -->|Rejected| Refusal[Return validation error]
+    Formula --> Result[Return estimate and matched evidence]
+    Gemini --> Result
+    Insufficient --> Result
+    Result --> UI
+
+    subgraph Legacy["Separate optional workflow — not connected to the web UI"]
+        Evaluate[POST /api/v1/evaluate] --> Graph[LangGraph actor, judge,<br/>and output guardrails]
+        Graph --> GeminiLegacy[Gemini valuation<br/>without comparable-sale evidence]
+        Evaluate --> PostgreSQL[(PostgreSQL<br/>persisted evaluation history)]
+    end
+```
+
+In Gemini mode, only matched sale dates, areas, and prices are passed to Gemini; CSV source references are excluded. Both comparable-sales modes are stateless and do not require PostgreSQL.
+
 ## Run locally on Windows (no Docker)
 
 The comparable-sales demo needs only Python 3.12 and Node.js. It does not need Docker, PostgreSQL, environment files, or a Gemini API key. The commands below use the included `.venv312` environment. If you have not installed the Python dependencies yet, create an environment and install them once:
