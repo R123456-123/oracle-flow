@@ -8,8 +8,8 @@ class PropertyInput(BaseModel):
     address: str = Field(..., min_length=3, description="Property address")
     property_type: str = Field(..., min_length=3, description="Type of property")
     size_sqft: float = Field(..., gt=0, description="Size in square feet")
-    age_years: int = Field(..., ge=0, description="Age in years")
-    has_legal_disputes: bool = Field(False, description="Known legal disputes?")
+    age_years: int | None = Field(None, ge=0, description="Age in years, if known")
+    has_legal_disputes: bool | None = Field(False, description="Known legal disputes, if known")
     currency: Literal["INR", "USD"] = Field("USD", description="Valuation currency")
 
     @field_validator("address", "property_type")

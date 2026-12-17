@@ -139,7 +139,7 @@ export default function Home() {
         <h1>A property estimate you can inspect.</h1>
         <p className="intro-copy">
           Compare a Pune property with recent reported sales from the same locality and property
-          type. Choose a transparent formula or an optional Gemini estimate grounded in those
+          type. Choose a transparent formula or a LangGraph + Gemini workflow grounded in those
           matched sales.
         </p>
       </section>
@@ -196,16 +196,17 @@ export default function Home() {
                   value="ai"
                 />
                 <span>
-                  <strong>Gemini AI</strong>
-                  <small>AI-selected estimate from matched sales</small>
+                  <strong>LangGraph + Gemini</strong>
+                  <small>Guarded AI workflow, saved to PostgreSQL</small>
                 </span>
               </label>
             </fieldset>
             {estimateMode === "ai" && (
               <p className="ai-disclosure">
-                AI mode sends the property details and matched sale dates, areas, and prices to
-                Google Gemini. Source references are not sent. Use only data you are permitted to
-                share; the result is not a certified appraisal.
+                LangGraph runs the AI evaluation and saves its result and matched sales in
+                PostgreSQL. Property details and matched sale dates, areas, and prices are sent to
+                Google Gemini; source references are excluded. Use only data you are permitted to
+                share. This is not a certified appraisal.
               </p>
             )}
             <div className="target-fields">
@@ -301,10 +302,10 @@ export default function Home() {
           <button className="estimate-button" disabled={isEstimating || isLoadingFile} type="submit">
             {isEstimating
               ? estimateMode === "ai"
-                ? "Asking Gemini…"
+                ? "Running LangGraph…"
                 : "Comparing sales…"
               : estimateMode === "ai"
-                ? "Get Gemini estimate"
+                ? "Run AI evaluation"
                 : "Calculate estimate"}
             <span aria-hidden="true">→</span>
           </button>
@@ -335,7 +336,7 @@ export default function Home() {
               <p className="eyebrow">
                 {result.status === "estimated"
                   ? estimateMode === "ai"
-                    ? "GEMINI AI ESTIMATE"
+                    ? "LANGGRAPH AI ESTIMATE"
                     : "COMPARABLE-SALES ESTIMATE"
                   : "MORE EVIDENCE NEEDED"}
               </p>
@@ -347,6 +348,11 @@ export default function Home() {
                 </p>
               )}
               <p className="result-message">{result.message}</p>
+              {"workflow_run_id" in result && result.workflow_run_id && (
+                <p className="result-message">
+                  Saved to PostgreSQL · Run ID {result.workflow_run_id}
+                </p>
+              )}
               <div className="evidence-counts">
                 <div>
                   <strong>{result.comparable_count}</strong>
@@ -400,7 +406,7 @@ export default function Home() {
 
               {"ai_reasoning" in result && result.ai_reasoning && (
                 <div className="ai-reasoning">
-                  <h3>Gemini&apos;s reasoning</h3>
+                  <h3>LangGraph actor reasoning</h3>
                   <p>{result.ai_reasoning}</p>
                   {result.ai_confidence !== null && (
                     <p className="ai-confidence">

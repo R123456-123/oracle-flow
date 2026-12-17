@@ -83,6 +83,24 @@ async def test_graph_refuses_before_model_for_injection():
 
     assert result["is_safe_to_process"] is False
     assert result["market_value_range"] == [0, 0]
+    assert result["oversight_audit_log"]["prompt_injection_detected"] is True
+
+
+@pytest.mark.asyncio
+async def test_graph_refuses_market_range_outside_comparable_evidence():
+    result = await run_graph(
+        {
+            **valid_property(),
+            "comparable_evidence": {
+                "supported_range_inr": [50, 70],
+                "matched_sales": [],
+            },
+        },
+        FakeStructuredModel(),
+    )
+
+    assert result["is_safe_to_process"] is False
+    assert "Market value range exceeds" in result["refusal_reason"]
 
 
 def test_graph_contains_required_nodes_and_mermaid():

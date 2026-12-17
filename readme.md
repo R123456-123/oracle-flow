@@ -1,6 +1,6 @@
 # Oracle Flow
 
-Oracle Flow estimates a Pune property's value from recent, user-provided comparable sales. The main demo is a transparent calculator: it shows which sales matched, which were excluded, and how the estimate was calculated. It does not invent or independently verify sale data.
+Oracle Flow estimates a Pune property's value from recent, user-provided comparable sales. Its two web-app methods have distinct paths: a deterministic calculator and a Gemini-backed LangGraph evaluation. Both start with the same inspectable matched sales; AI evaluations are validated and saved to PostgreSQL.
 
 ## Architecture
 
@@ -13,22 +13,23 @@ flowchart TD
     Enough -->|No| Insufficient[Return insufficient-data result]
     Enough -->|Yes| Mode{Selected method}
     Mode -->|Comparable sales| Formula[Calculate median estimate<br/>and inclusive Q1-Q3 range]
-    Mode -->|Gemini AI| Guardrails[Input heuristics<br/>conditional injection classifier<br/>out-of-domain check]
-    Guardrails -->|Safe| Gemini[Gemini selects an estimate<br/>within the evidence range]
-    Guardrails -->|Rejected| Refusal[Return validation error]
+    Mode -->|LangGraph + Gemini| Graph[LangGraph orchestration]
+    Graph --> Heuristics[Input heuristics<br/>injection classifier<br/>out-of-domain check]
+    Heuristics --> Actor[Actor drafts valuation]
+    Actor --> Judge[Judge reviews draft]
+    Judge --> Validator[Output and evidence validation]
+    Actor <-->|Structured model calls| Gemini[Google Gemini]
+    Judge <-->|Structured model calls| Gemini
+    Validator -->|Valid| Save[Persist evaluation]
+    Save --> DB[(PostgreSQL)]
+    Validator -->|Rejected| Refusal[Return validation error]
     Formula --> Result[Return estimate and matched evidence]
-    Gemini --> Result
+    Save --> Result
     Insufficient --> Result
     Result --> UI
-
-    subgraph Legacy["Separate optional workflow — not connected to the web UI"]
-        Evaluate[POST /api/v1/evaluate] --> Graph[LangGraph actor, judge,<br/>and output guardrails]
-        Graph --> GeminiLegacy[Gemini valuation<br/>without comparable-sale evidence]
-        Evaluate --> PostgreSQL[(PostgreSQL<br/>persisted evaluation history)]
-    end
 ```
 
-In Gemini mode, only matched sale dates, areas, and prices are passed to Gemini; CSV source references are excluded. Both comparable-sales modes are stateless and do not require PostgreSQL.
+In AI mode, only the target details and matched sale dates, areas, and prices are sent to Gemini and stored with the evaluation; CSV source references are excluded. PostgreSQL backs persisted AI evaluation history. The deterministic calculator remains stateless and does not require PostgreSQL.
 
 ## Run locally on Windows (no Docker)
 
@@ -61,21 +62,27 @@ npm run dev
 
 If frontend dependencies have not been installed, run `npm ci` in `frontend` once before `npm run dev`. Open [http://localhost:3000](http://localhost:3000). The API is at [http://localhost:8000](http://localhost:8000), with interactive docs at [http://localhost:8000/docs](http://localhost:8000/docs). Stop each server with `Ctrl+C`.
 
-The comparable-sales formula works without a key or database. Gemini mode requires `GEMINI_API_KEY` but works without PostgreSQL; it sends the property details and matched sale dates, areas, and prices to Google Gemini, not the CSV source references. `/health/ready` reports whether the optional database is available.
+The comparable-sales formula works without a key or database. The web app's AI mode requires `GEMINI_API_KEY` and a PostgreSQL `DATABASE_URL`; it sends the property details and matched sale dates, areas, and prices to Google Gemini and saves the evaluation in PostgreSQL. Source references are excluded. Run database migrations before using AI mode:
 
-To run the optional database-backed features using Docker Desktop instead, start the API and PostgreSQL with `docker compose up --build`.
+```powershell
+.\.venv312\Scripts\python.exe -m alembic upgrade head
+```
+
+Set `DATABASE_URL` to a SQLAlchemy async URL (`postgresql+asyncpg://...`) and `GEMINI_API_KEY` in the API environment. You can use a managed PostgreSQL service without Docker; run the migration command after that database is reachable. Docker Compose applies migrations when its backend starts. `/health/ready` reports whether the database connection is available.
+
+To run PostgreSQL locally with Docker Desktop, start the services with `docker compose up --build`.
 
 ## Deploy the API to Render
 
 For a Render Python web service, use the repository root as the root directory and set:
 
 - **Build command:** `pip install .`
-- **Start command:** `cd backend && python -m uvicorn main:app --host 0.0.0.0 --port $PORT`
+- **Start command:** `if [ -n "$DATABASE_URL" ]; then python -m alembic upgrade head; fi; cd backend && python -m uvicorn main:app --host 0.0.0.0 --port $PORT`
 - **Health check path:** `/health`
 
 The root `.python-version` pins Python 3.12.10, matching the version required by `pyproject.toml`. Do not use `pip install -r requirements.txt`; this project declares dependencies in `pyproject.toml`.
 
-Set `GEMINI_API_KEY` in Render's environment variables to enable Gemini mode. If the frontend is hosted separately, also set `CORS_ORIGINS` to its exact HTTPS origin and configure the frontend's `NEXT_PUBLIC_API_BASE_URL` to the Render API URL. The comparable-sales and Gemini comparable-sales endpoints do not require PostgreSQL; the legacy evaluation-history endpoints do.
+Configure `GEMINI_API_KEY` and a PostgreSQL `DATABASE_URL` in Render's environment variables to enable AI mode. The URL must use the `postgresql+asyncpg://` scheme. When `DATABASE_URL` is set, the start command applies Alembic migrations before starting the API; without it, the API can still serve database-free deterministic estimates. If the frontend is hosted separately, set `CORS_ORIGINS` to its exact HTTPS origin and configure the frontend's `NEXT_PUBLIC_API_BASE_URL` to the Render API URL. The AI workflow and evaluation-history endpoints require PostgreSQL.
 
 ## Use the calculator
 
@@ -83,19 +90,18 @@ Enter the target property's locality, type, and area, then upload a CSV. Require
 
 The calculator matches locality and property type without case or whitespace differences, and excludes sales older than 730 days or dated in the future. It needs at least three matching sales. The estimate uses the median sale price per square foot; the range uses the inclusive 25th and 75th percentiles. It makes no adjustments for age, condition, floor, or amenities. Comparable data is submitted with the request and is not saved by this calculator.
 
-## AI estimate and optional experimental workflow
+## AI workflow in the web app
 
-Select **Gemini AI** in the web app to request an estimate using the same matched sales as evidence. Python filters the sales and calculates a reproducible percentile range; Gemini chooses a point estimate within that range and explains its reasoning. The model's confidence is self-reported, not calibrated. Property details and matched sale dates, areas, and prices are sent to Google Gemini; source references are not. Data is user-provided and not independently verified.
+Select **LangGraph + Gemini** in the web app to run the multi-step AI workflow on the same matched sales. LangGraph coordinates input guardrails, an actor draft, a judge review, and output validation; Gemini supplies the structured model responses. The market-value range must stay within the deterministic evidence range. The result and matched sale facts are saved to PostgreSQL, and the UI displays the evaluation run ID. Confidence is model self-assessed, not calibrated. Source references are not sent to Gemini or stored. Data is user-provided and not independently verified.
 
-The separate `POST /api/v1/evaluate` endpoint runs the experimental Gemini/LangGraph valuation workflow using property details without comparable-sale evidence. It requires `GEMINI_API_KEY` and PostgreSQL for persisted evaluation history. The safety-evaluation reporting endpoints also require the database.
+The API-only `POST /api/v1/evaluate` endpoint also runs the LangGraph workflow for callers that provide property details directly. The web app's AI mode uses `POST /api/v1/ai-comparable-estimates`, which additionally supplies matched comparable-sale evidence. Both paths use Gemini and persist their evaluation records in PostgreSQL.
 
 ## Tech stack
 
 - **Web app:** Next.js, React, TypeScript, and Tailwind CSS. It reads a CSV, collects the target property, and displays the API result.
 - **Calculator API:** Python, FastAPI, and Pydantic validate requests; SlowAPI limits requests; the calculator uses the submitted comparable sales.
-- **AI estimate:** Gemini with LangChain structured output, using matched comparable sales supplied by the user.
-- **Experimental AI workflow:** Gemini with LangGraph and LangChain Core. Guardrails screen inputs and validate model output.
-- **Database:** PostgreSQL with SQLAlchemy and Alembic for the optional evaluation history and report endpoints. Comparable-sales requests are not stored.
+- **AI estimate:** LangGraph coordinates guardrails, actor/judge evaluation, and output validation; Gemini with LangChain structured output provides model responses.
+- **Database:** PostgreSQL with SQLAlchemy and Alembic persists AI evaluation inputs/results and serves evaluation history. Comparable sales in deterministic mode are not stored.
 - **Run and check:** Uvicorn starts the API and npm starts the web app; Docker Compose is optional for PostgreSQL-backed features. Pytest, Ruff, mypy, and Vitest support development; GitHub Actions runs CI.
 
 ## Development checks

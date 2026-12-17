@@ -43,6 +43,8 @@ export interface ComparableEstimateResult {
 export interface AIComparableEstimateResult extends ComparableEstimateResult {
   ai_reasoning: string | null;
   ai_confidence: number | null;
+  ai_engine: "langgraph" | null;
+  workflow_run_id: string | null;
 }
 
 export type ApiErrorKind =

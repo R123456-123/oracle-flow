@@ -10,14 +10,16 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents import run_orchestration
+from agents.graph import run_graph_with_trace
 from app.comparable_ai import (
     AIEstimateOutOfRangeError,
     AIInputRejectedError,
-    GeminiNotConfiguredError,
-    estimate_with_gemini,
+    build_ai_response,
+    build_graph_input,
 )
 from app.comparable_sales import (
     AIComparableEstimateResponse,
@@ -197,21 +199,70 @@ async def estimate_comparable_sales(
 async def estimate_comparables_with_ai(
     request: Request,
     payload: ComparableEstimateRequest,
+    session: AsyncSession = Depends(get_db_session),
 ) -> AIComparableEstimateResponse:
-    """Use Gemini to select an estimate from matched user-provided comparable sales."""
+    """Run a LangGraph estimate from matched sales and persist its evaluation."""
+    evidence = estimate_from_comparables(payload)
+    if evidence.status != "estimated":
+        return AIComparableEstimateResponse(**evidence.model_dump())
+
+    if not settings.gemini_api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="AI estimates require GEMINI_API_KEY. Set it in the API environment.",
+        )
+
+    graph_input = build_graph_input(payload, evidence)
+    started_at = time.perf_counter()
+    run = EvaluationRun(input=graph_input, status="running", model=LLM_MODEL_ID)
     try:
-        return await estimate_with_gemini(payload)
-    except GeminiNotConfiguredError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        session.add(run)
+        await session.commit()
+        await session.refresh(run)
+    except SQLAlchemyError as exc:
+        await session.rollback()
+        logger.exception("Could not start LangGraph evaluation in PostgreSQL")
+        raise HTTPException(
+            status_code=503,
+            detail="AI mode requires a reachable PostgreSQL database with migrations applied.",
+        ) from exc
+
+    try:
+        graph_result = await run_graph_with_trace(graph_input)
+        response = build_ai_response(evidence, graph_result)
+        run.output = graph_result["final_valuation"]
+        run.status = "completed"
+        run.latency_ms = round((time.perf_counter() - started_at) * 1000)
+        await session.commit()
+        return response.model_copy(update={"workflow_run_id": str(run.id)})
     except AIInputRejectedError as exc:
+        await session.rollback()
+        run.status = "failed"
+        run.latency_ms = round((time.perf_counter() - started_at) * 1000)
+        await session.commit()
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except AIEstimateOutOfRangeError as exc:
+        await session.rollback()
+        run.status = "failed"
+        run.latency_ms = round((time.perf_counter() - started_at) * 1000)
+        await session.commit()
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except SQLAlchemyError as exc:
+        await session.rollback()
+        logger.exception("Could not save LangGraph evaluation to PostgreSQL")
+        raise HTTPException(
+            status_code=503,
+            detail="PostgreSQL became unavailable while saving the AI evaluation.",
+        ) from exc
     except Exception as exc:
-        logger.exception("Gemini comparable estimate failed")
+        await session.rollback()
+        run.status = "failed"
+        run.latency_ms = round((time.perf_counter() - started_at) * 1000)
+        await session.commit()
+        logger.exception("LangGraph comparable estimate failed")
         raise HTTPException(
             status_code=502,
-            detail="Gemini could not complete the estimate. Check the API key and backend logs.",
+            detail="LangGraph could not complete the estimate. Check the API logs.",
         ) from exc
 
 

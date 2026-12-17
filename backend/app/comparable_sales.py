@@ -60,6 +60,8 @@ class ComparableEstimateResponse(BaseModel):
 class AIComparableEstimateResponse(ComparableEstimateResponse):
     ai_reasoning: str | None = None
     ai_confidence: float | None = Field(default=None, ge=0, le=1)
+    ai_engine: Literal["langgraph"] | None = None
+    workflow_run_id: str | None = None
 
 
 def _normalize(value: str) -> str:

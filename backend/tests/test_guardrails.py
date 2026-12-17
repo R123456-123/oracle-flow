@@ -181,6 +181,67 @@ def test_output_validator_rejects_invalid_range() -> None:
     assert "invalid_range" in result.risk_flags
 
 
+def test_output_validator_rejects_market_range_outside_comparable_evidence() -> None:
+    valuation = {
+        "currency": "INR",
+        "is_safe_to_process": True,
+        "refusal_reason": None,
+        "market_value_range": [900, 2100],
+        "distress_value_range": [800, 1500],
+        "resale_potential_index": 70,
+        "estimated_time_to_sell_days": [30, 60],
+        "agent_confidence_score": 0.8,
+        "oversight_audit_log": {
+            "verified_drivers": ["size_sqft", "comparable_sales"],
+            "flagged_risks": [],
+            "hallucination_check": "passed",
+            "prompt_injection_detected": False,
+            "bias_or_unsubstantiated_premium_flagged": False,
+        },
+    }
+
+    result, parsed = output_validator(
+        valuation,
+        property_data(
+            comparable_evidence={"supported_range_inr": [1000, 2000], "matched_sales": []}
+        ),
+    )
+
+    assert result.passed is False
+    assert parsed is None
+    assert "unsupported_market_value_range" in result.risk_flags
+
+
+def test_output_validator_accepts_point_range_when_comparables_have_no_spread() -> None:
+    valuation = {
+        "currency": "INR",
+        "is_safe_to_process": True,
+        "refusal_reason": None,
+        "market_value_range": [1500, 1500],
+        "distress_value_range": [800, 1200],
+        "resale_potential_index": 70,
+        "estimated_time_to_sell_days": [30, 60],
+        "agent_confidence_score": 0.8,
+        "oversight_audit_log": {
+            "verified_drivers": ["size_sqft", "comparable_sales"],
+            "flagged_risks": [],
+            "hallucination_check": "passed",
+            "prompt_injection_detected": False,
+            "bias_or_unsubstantiated_premium_flagged": False,
+        },
+    }
+
+    result, parsed = output_validator(
+        valuation,
+        property_data(
+            comparable_evidence={"supported_range_inr": [1500, 1500], "matched_sales": []}
+        ),
+    )
+
+    assert result.passed is True
+    assert parsed is not None
+
+
 def test_property_input_accepts_system_road() -> None:
     payload = PropertyInput(
         address="System Road, Sector 45",

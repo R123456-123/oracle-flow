@@ -107,17 +107,19 @@ describe("Pune comparable sales page", () => {
     expect(screen.getAllByText(/not independently verified/i).length).toBeGreaterThan(0);
   });
 
-  it("sends the same uploaded evidence to Gemini when AI mode is selected", async () => {
+  it("runs LangGraph with the same uploaded evidence in AI mode", async () => {
     vi.mocked(api.estimateComparablesWithAI).mockResolvedValue({
       ...estimatedResult,
-      message: "Gemini estimate based on 3 matched reported sales.",
+      message: "LangGraph estimate reviewed against 3 matched reported sales.",
       ai_reasoning: "The estimate is supported by the matched sale prices.",
       ai_confidence: 0.7,
+      ai_engine: "langgraph",
+      workflow_run_id: "run-123",
     });
     render(<Home />);
 
     const comparableMode = screen.getByRole("radio", { name: /Comparable sales/ });
-    const aiMode = screen.getByRole("radio", { name: /Gemini AI/ });
+    const aiMode = screen.getByRole("radio", { name: /LangGraph \+ Gemini/ });
     expect(comparableMode).toBeChecked();
     fireEvent.click(aiMode);
     expect(aiMode).toBeChecked();
@@ -129,7 +131,7 @@ describe("Pune comparable sales page", () => {
       target: { value: "1000" },
     });
     await uploadCsv();
-    fireEvent.click(screen.getByRole("button", { name: /get gemini estimate/i }));
+    fireEvent.click(screen.getByRole("button", { name: /run ai evaluation/i }));
 
     await waitFor(() => {
       expect(api.estimateComparablesWithAI).toHaveBeenCalledWith(
@@ -143,7 +145,8 @@ describe("Pune comparable sales page", () => {
         }),
       );
     });
-    expect(await screen.findByText("GEMINI AI ESTIMATE")).toBeInTheDocument();
+    expect(await screen.findByText("LANGGRAPH AI ESTIMATE")).toBeInTheDocument();
+    expect(screen.getByText(/Saved to PostgreSQL · Run ID run-123/)).toBeInTheDocument();
     expect(screen.getByText("The estimate is supported by the matched sale prices.")).toBeInTheDocument();
   });
 

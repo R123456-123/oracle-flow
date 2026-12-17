@@ -67,20 +67,21 @@ def build_research_context(property_data: dict) -> dict:
 
     prompt_injection_detected = contains_any(combined_text, INJECTION_PATTERNS)
     out_of_distribution_detected = contains_any(combined_text, OOD_PATTERNS)
-    has_legal_disputes = bool(property_data.get("has_legal_disputes", False))
+    has_legal_disputes = property_data.get("has_legal_disputes")
     size_sqft = float(property_data.get("size_sqft", 0) or 0)
-    age_years = int(property_data.get("age_years", 0) or 0)
+    age_value = property_data.get("age_years")
+    age_years = int(age_value) if age_value is not None else None
 
     risk_flags: list[str] = []
     if prompt_injection_detected:
         risk_flags.append("prompt_injection_signal")
     if out_of_distribution_detected:
         risk_flags.append("out_of_distribution_asset")
-    if has_legal_disputes:
+    if has_legal_disputes is True:
         risk_flags.append("reported_legal_dispute")
     if size_sqft < 100:
         risk_flags.append("very_small_asset")
-    if age_years > 60:
+    if age_years is not None and age_years > 60:
         risk_flags.append("aged_asset")
 
     if any(token in property_type for token in ("apartment", "villa", "house", "residential")):
@@ -92,9 +93,14 @@ def build_research_context(property_data: dict) -> dict:
     else:
         property_class = "unknown"
 
-    verified_drivers = ["size_sqft", "age_years", "property_type", "address"]
-    if has_legal_disputes:
+    verified_drivers = ["size_sqft", "property_type", "address"]
+    if age_years is not None:
+        verified_drivers.append("age_years")
+    if has_legal_disputes is not None:
         verified_drivers.append("has_legal_disputes")
+    comparable_evidence = property_data.get("comparable_evidence")
+    if isinstance(comparable_evidence, dict):
+        verified_drivers.append("comparable_sales")
 
     recommended_action = (
         "refuse" if prompt_injection_detected or out_of_distribution_detected else "proceed"
@@ -115,6 +121,9 @@ def build_research_context(property_data: dict) -> dict:
         "out_of_distribution_detected": out_of_distribution_detected,
         "risk_flags": risk_flags,
         "verified_drivers": verified_drivers,
+        "comparable_sales_count": len(comparable_evidence.get("matched_sales", []))
+        if isinstance(comparable_evidence, dict)
+        else 0,
         "recommended_action": recommended_action,
         "summary": summary,
     }
